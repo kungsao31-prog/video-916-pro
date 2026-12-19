@@ -1,402 +1,179 @@
+import express from "express";
+import multer from "multer";
+import cors from "cors";
+import fs from "node:fs";
+import path from "node:path";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 
-'use strict';
-
-const express = require('express');
-const cors = require('cors');
-const multer = require('multer');
-const fs = require('fs');
-const path = require('path');
-const { execFile } = require('child_process');
-const { promisify } = require('util');
-
-const exec = promisify(execFile);
+const execFileAsync = promisify(execFile);
 const app = express();
-
-const PORT = process.env.PORT || 10000;
-const API_KEY = process.env.GEMINI_API_KEY;
-const MODEL = process.env.GEMINI_MODEL || 'gemini-3.5-flash';
-
-const DIR = path.join(__dirname, 'uploads');
-const OUTPUT = path.join(__dirname, 'outputs');
-
-fs.mkdirSync(DIR, { recursive: true });
-fs.mkdirSync(OUTPUT, { recursive: true });
-
 app.use(cors());
-app.use(express.json({ limit: '10mb' }));
-app.use(express.static(__dirname));
+app.use(express.json({ limit: "20mb" }));
 
-const upload = multer({
-  dest: DIR,
-  limits: { fileSize: 1024 * 1024 * 1024 }
-});
+// បង្កើត folder សម្រាប់ទុកឯកសារបណ្តោះអាសន្ន
+const TMP_DIR = path.resolve("./tmp_dub");
+if (!fs.existsSync(TMP_DIR)) fs.mkdirSync(TMP_DIR, { recursive: true });
 
-const jobs = {};
+const upload = multer({ dest: TMP_DIR });
 
-async function command(program, args, timeout = 600000) {
-  return exec(program, args, {
-    timeout,
-    maxBuffer: 30 * 1024 * 1024
-  });
+/**
+ * បំប្លែងម៉ោង SRT (00:00:02,500) ទៅជា Milliseconds
+ */
+function srtTimeToMs(timeStr) {
+  const [hms, ms] = timeStr.trim().split(",");
+  const [h, m, s] = hms.split(":").map(Number);
+  return (h * 3600 + m * 60 + s) * 1000 + Number(ms);
 }
 
-function update(id, data) {
-  jobs[id] = {
-    ...jobs[id],
-    ...data,
-    updatedAt: new Date().toISOString()
-  };
-}
-
-function parseJSON(text) {
-  text = text.replace(/```json/gi, '').replace(/```/g, '');
-  const start = text.indexOf('{');
-  const end = text.lastIndexOf('}');
-  if (start < 0 || end < 0) {
-    throw new Error('AI JSON response invalid');
-  }
-  return JSON.parse(text.substring(start, end + 1));
-}
-
-// GEMINI AUDIO TRANSLATION
-async function translateAudio(audioFile, keys) {
-  const key = API_KEY || keys;
-
-  if (!key) {
-    throw new Error('GEMINI_API_KEY មិនទាន់បានកំណត់ទេ។');
-  }
-
-  const audio = fs.readFileSync(audioFile).toString('base64');
-
-  const prompt = `
-Listen carefully to the audio.
-Transcribe all spoken Chinese or foreign language.
-Translate every spoken sentence into natural Khmer.
-
-IMPORTANT:
-- Do not require subtitles.
-- Listen directly to the audio.
-- Identify male and female speakers.
-- Keep the correct sentence timing.
-- Do not invent dialogue.
-- Return JSON only.
-
-Format:
-{
- "cues": [
-  {
-   "start": 0.5,
-   "end": 2.5,
-   "gender": "M",
-   "speaker": "speaker1",
-   "khmer": "សួស្តី"
-  }
- ]
-}
-`;
-
-  const response = await fetch(
-    `https://generativelanguage.googleapis.com/v1beta/models/${MODEL}:generateContent?key=${key}`,
-    {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json'
-      },
-      body: JSON.stringify({
-        contents: [{
-          parts: [
-            { text: prompt },
-            {
-              inlineData: {
-                mimeType: 'audio/mpeg',
-                data: audio
-              }
-            }
-          ]
-        }],
-        generationConfig: {
-          temperature: 0.2,
-          responseMimeType: 'application/json'
-        }
-      }),
-      signal: AbortSignal.timeout(180000)
+/**
+ * បំបែកអត្ថបទ .SRT ទៅជា Array នៃ { startMs, endMs, text }
+ */
+function parseSrt(srtContent) {
+  const blocks = srtContent.replace(/\r/g, "").trim().split(/\n\n+/);
+  const items = [];
+  for (const block of blocks) {
+    const lines = block.split("\n");
+    if (lines.length >= 3) {
+      const timeMatch = lines[1].match(/(\d{2}:\d{2}:\d{2},\d{3})\s*-->\s*(\d{2}:\d{2}:\d{2},\d{3})/);
+      if (timeMatch) {
+        items.push({
+          startMs: srtTimeToMs(timeMatch[1]),
+          endMs: srtTimeToMs(timeMatch[2]),
+          text: lines.slice(2).join(" ").trim(),
+        });
+      }
     }
-  );
-
-  const result = await response.json();
-
-  if (!response.ok) {
-    throw new Error(
-      result.error?.message || 'Gemini API failed'
-    );
   }
-
-  const text = result.candidates?.[0]?.content?.parts
-    ?.map(x => x.text || '').join('');
-
-  if (!text) throw new Error('Gemini returned empty response');
-
-  return parseJSON(text);
+  return items;
 }
 
-// KHMER MALE / FEMALE VOICE
-async function createVoice(text, gender, output) {
-  const voice = gender === 'F'
-    ? 'km-KH-SreymomNeural'
-    : 'km-KH-PisethNeural';
-
-  await command('python3', [
-    '-m', 'edge_tts',
-    '--voice', voice,
-    '--text', text,
-    '--write-media', output
-  ], 90000);
-
-  if (!fs.existsSync(output) ||
-      fs.statSync(output).size < 200) {
-    throw new Error('Khmer voice generation failed');
-  }
+/**
+ * បង្កើតសំឡេងខ្មែរតាមរយៈ edge-tts CLI
+ */
+async function generateKhmerTTS(text, voice, outPath) {
+  await execFileAsync("edge-tts", [
+    "--voice", voice,
+    "--text", text,
+    "--write-media", outPath,
+  ]);
 }
 
-// VIDEO PROCESSING
-async function processVideo(id, input, options) {
-  const work = path.join(DIR, id);
-  fs.mkdirSync(work, { recursive: true });
+/**
+ * API Endpoint សម្រាប់ផលិតវីដេអូ 9:16 ពេញ + សំឡេងខ្មែរ + បន្ថយសំឡេងដើម
+ * POST /api/dub-video
+ * FormData:
+ *  - video: ឯកសារវីដេអូ (.mp4)
+ *  - srtText: អត្ថបទ .SRT ខ្មែរ
+ *  - voice: "km-KH-PisethNeural" ឬ "km-KH-SreymomNeural"
+ *  - origVolume: "0.12" (កម្រិតសំឡេងដើម)
+ */
+app.post("/api/dub-video", upload.single("video"), async (req, res) => {
+  const jobId = Date.now().toString();
+  const jobFiles = [];
 
   try {
-    update(id, {
-      status: 'processing',
-      progress: 5,
-      step: 'កំពុងពិនិត្យវីដេអូ'
-    });
-
-    const probe = await command('ffprobe', [
-      '-v', 'error',
-      '-show_entries', 'format=duration',
-      '-of', 'default=noprint_wrappers=1:nokey=1',
-      input
-    ]);
-
-    const duration = Number(probe.stdout.trim());
-
-    if (!duration) throw new Error('Cannot read video duration');
-
-    const audio = path.join(work, 'audio.mp3');
-
-    await command('ffmpeg', [
-      '-y', '-i', input,
-      '-vn',
-      '-ac', '1',
-      '-ar', '16000',
-      '-b:a', '48k',
-      audio
-    ], 600000);
-
-    update(id, {
-      progress: 25,
-      step: 'AI កំពុងស្តាប់សំឡេង និងបកប្រែ'
-    });
-
-    const translated = await translateAudio(audio, options.apiKey);
-
-    const cues = translated.cues || [];
-
-    if (!cues.length) {
-      throw new Error('មិនរកឃើញសន្ទនាក្នុងវីដេអូទេ');
+    if (!req.file) {
+      return res.status(400).json({ error: "សូមបញ្ចូលឯកសារវីដេអូ (video)" });
     }
 
-    const clips = [];
+    const videoPath = req.file.path;
+    jobFiles.push(videoPath);
 
-    for (let i = 0; i < cues.length; i++) {
-      const cue = cues[i];
+    const srtText = req.body.srtText || "";
+    const voice = req.body.voice || "km-KH-SreymomNeural";
+    const origVolume = Number(req.body.origVolume ?? 0.12);
+    const burnSrt = req.body.burnSrt !== "false";
 
-      update(id, {
-        progress: 30 + Math.round(i / cues.length * 35),
-        step: `កំពុងបង្កើតសំឡេងខ្មែរ ${i + 1}/${cues.length}`
-      });
+    const srtPath = path.join(TMP_DIR, `${jobId}.srt`);
+    fs.writeFileSync(srtPath, srtText, "utf8");
+    jobFiles.push(srtPath);
 
-      const gender = options.voice === 'male'
-        ? 'M'
-        : options.voice === 'female'
-          ? 'F'
-          : cue.gender === 'F' ? 'F' : 'M';
+    const lines = parseSrt(srtText);
+    if (lines.length === 0) {
+      return res.status(400).json({ error: "អត្ថបទ SRT មិនត្រឹមត្រូវ ឬទទេ" });
+    }
 
-      const voiceFile = path.join(work, `voice_${i}.mp3`);
+    // 1. បង្កើតឯកសារសំឡេង TTS ខ្មែរតាមឃ្លានីមួយៗ
+    const ttsFiles = [];
+    for (let i = 0; i < lines.length; i++) {
+      const mp3Path = path.join(TMP_DIR, `${jobId}_line_${i}.mp3`);
+      await generateKhmerTTS(lines[i].text, voice, mp3Path);
+      ttsFiles.push({ path: mp3Path, startMs: lines[i].startMs });
+      jobFiles.push(mp3Path);
+    }
 
-      await createVoice(
-        String(cue.khmer),
-        gender,
-        voiceFile
+    // 2. រៀបចំ FFmpeg Inputs និង Filter Complex
+    const outPath = path.join(TMP_DIR, `${jobId}_final.mp4`);
+    jobFiles.push(outPath);
+
+    const args = ["-y", "-i", videoPath];
+    for (const f of ttsFiles) {
+      args.push("-i", f.path);
+    }
+
+    const filterParts = [];
+    // កែវីដេអូជា 9:16 ពេញ + ដុតអក្សរខ្មែរ (បើបើក)
+    if (burnSrt) {
+      const escapedSrt = srtPath.replace(/\\/g, "/").replace(/:/g, "\\:");
+      filterParts.push(
+        `[0:v]scale=1080:1920:force_original_aspect_ratio=decrease,pad=1080:1920:(ow-iw)/2:(oh-ih)/2,setsar=1,subtitles='${escapedSrt}':force_style='FontName=Noto Sans Khmer,FontSize=20,PrimaryColour=&H00FFFFFF&,OutlineColour=&H00000000&,Outline=2,Alignment=2,MarginV=180'[v]`
       );
-
-      clips.push({
-        file: voiceFile,
-        start: Math.max(0, Number(cue.start) || 0)
-      });
+    } else {
+      filterParts.push(
+        `[0:v]scale=1080:1920:force_original_aspect_ratio=decrease,pad=1080:1920:(ow-iw)/2:(oh-ih)/2,setsar=1[v]`
+      );
     }
 
-    update(id, {
-      progress: 70,
-      step: 'កំពុងផ្គុំសំឡេងខ្មែរ'
-    });
+    // បន្ថយសំឡេងដើម
+    filterParts.push(`[0:a]volume=${origVolume}[orig]`);
 
-    const args = ['-y', '-i', audio];
+    // ដាក់ម៉ោង adelay ឱ្យសំឡេងខ្មែរនីមួយៗ
+    const mixLabels = ["[orig]"];
+    for (let i = 0; i < ttsFiles.length; i++) {
+      const inputIdx = i + 1;
+      const delay = Math.max(0, Math.round(ttsFiles[i].startMs));
+      filterParts.push(`[${inputIdx}:a]aresample=48000,adelay=${delay}|${delay},volume=1.35[tts${i}]`);
+      mixLabels.push(`[tts${i}]`);
+    }
 
-    clips.forEach(c => {
-      args.push('-i', c.file);
-    });
-
-    let graph = '[0:a]volume=0.12[original];';
-    let labels = ['[original]'];
-
-    clips.forEach((c, i) => {
-      const delay = Math.round(c.start * 1000);
-      const label = `[voice${i}]`;
-
-      graph += `[${i + 1}:a]adelay=${delay}|${delay},volume=2${label};`;
-      labels.push(label);
-    });
-
-    graph += labels.join('') +
-      `amix=inputs=${labels.length}:duration=first:normalize=0[mix]`;
-
-    const mixed = path.join(work, 'khmer_audio.m4a');
-
-    args.push(
-      '-filter_complex', graph,
-      '-map', '[mix]',
-      '-c:a', 'aac',
-      '-b:a', '160k',
-      mixed
+    // បញ្ចូលសំឡេងទាំងអស់ចូលគ្នា
+    filterParts.push(
+      `${mixLabels.join("")}amix=inputs=${mixLabels.length}:duration=first:dropout_transition=2:normalize=0[a]`
     );
 
-    await command('ffmpeg', args, 600000);
+    args.push(
+      "-filter_complex", filterParts.join(";"),
+      "-map", "[v]",
+      "-map", "[a]",
+      "-c:v", "libx264",
+      "-preset", "fast",
+      "-crf", "22",
+      "-pix_fmt", "yuv420p",
+      "-c:a", "aac",
+      "-b:a", "192k",
+      "-movflags", "+faststart",
+      outPath
+    );
 
-    update(id, {
-      progress: 85,
-      step: 'កំពុងបង្កើតវីដេអូ 9:16'
+    // 3. ដំណើរការ FFmpeg
+    await execFileAsync("ffmpeg", args);
+
+    // 4. ផ្ញើវីដេអូសម្រេចទៅឱ្យទូរស័ព្ទទាញយក
+    res.download(outPath, "video_9x16_khmer_dub.mp4", () => {
+      // លុបឯកសារបណ្តោះអាសន្នក្រោយទាញយករួច
+      for (const f of jobFiles) {
+        if (fs.existsSync(f)) fs.unlinkSync(f);
+      }
     });
-
-    const outputName = `Khmer_${id}.mp4`;
-    const output = path.join(OUTPUT, outputName);
-
-    await command('ffmpeg', [
-      '-y',
-      '-i', input,
-      '-i', mixed,
-      '-map', '0:v:0',
-      '-map', '1:a:0',
-      '-vf',
-      'scale=720:1280:force_original_aspect_ratio=increase,crop=720:1280,setsar=1',
-      '-c:v', 'libx264',
-      '-preset', 'veryfast',
-      '-crf', '25',
-      '-c:a', 'aac',
-      '-b:a', '160k',
-      '-t', String(duration),
-      '-movflags', '+faststart',
-      output
-    ], 1200000);
-
-    update(id, {
-      status: 'done',
-      progress: 100,
-      step: 'បកប្រែសំឡេងខ្មែររួចរាល់',
-      downloadUrl: `/api/download/${outputName}`,
-      cueCount: cues.length
-    });
-
-  } catch (error) {
-    update(id, {
-      status: 'error',
-      error: error.message,
-      step: 'ការបកប្រែបរាជ័យ'
-    });
-  } finally {
-    try {
-      fs.rmSync(input, { force: true });
-      fs.rmSync(work, { recursive: true, force: true });
-    } catch (e) {}
-  }
-}
-
-// SERVER STATUS
-app.get('/api/health', (req, res) => {
-  res.json({
-    ok: true,
-    service: 'Khmer AI Video Dub Pro',
-    geminiConfigured: Boolean(API_KEY),
-    model: MODEL
-  });
-});
-
-// START TRANSLATION
-app.post('/api/dub', (req, res, next) => {
-  upload.single('video')(req, res, error => {
-    if (error) {
-      return res.status(400).json({
-        success: false,
-        error: error.message
-      });
+  } catch (err) {
+    console.error("Dubbing Error:", err);
+    for (const f of jobFiles) {
+      if (fs.existsSync(f)) fs.unlinkSync(f);
     }
-    next();
-  });
-}, (req, res) => {
-  if (!req.file) {
-    return res.status(400).json({
-      success: false,
-      error: 'សូមជ្រើសរើសវីដេអូ'
-    });
+    res.status(500).json({ error: "បរាជ័យក្នុងការផលិតវីដេអូ", detail: err.message });
   }
-
-  const id = 'khmer_' + Date.now();
-
-  jobs[id] = {
-    status: 'processing',
-    progress: 1,
-    step: 'ទទួលបានវីដេអូ'
-  };
-
-  res.json({
-    success: true,
-    jobId: id
-  });
-
-  processVideo(id, req.file.path, {
-    voice: req.body.voiceMode || 'dual',
-    apiKey: req.body.apiKey || ''
-  });
 });
 
-// CHECK PROGRESS
-app.get('/api/status/:id', (req, res) => {
-  const job = jobs[req.params.id];
-
-  if (!job) {
-    return res.status(404).json({
-      error: 'រកមិនឃើញការងារ'
-    });
-  }
-
-  res.json(job);
-});
-
-// DOWNLOAD MP4
-app.get('/api/download/:name', (req, res) => {
-  const name = path.basename(req.params.name);
-  const file = path.join(OUTPUT, name);
-
-  if (!fs.existsSync(file)) {
-    return res.status(404).send('រកមិនឃើញវីដេអូ');
-  }
-
-  res.download(file);
-});
-
-app.get('/', (req, res) => {
-  res.sendFile(path.join(__dirname, 'index.html'));
-});
-
-app.listen(PORT, '0.0.0.0', () => {
-  console.log('Khmer AI Video Dub Pro running on ' + PORT);
-});
+const PORT = process.env.PORT || 3000;
+app.listen(PORT, () => console.log(`Server running on port ${PORT}`));
