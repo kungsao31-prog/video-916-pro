@@ -11,6 +11,16 @@ const app = express();
 app.use(cors());
 app.use(express.json({ limit: "20mb" }));
 
+// បម្រើកម្មវិធី Web/PWA ពី Repository ដដែល
+const PUBLIC_DIR = path.resolve(".");
+app.use(express.static(PUBLIC_DIR, { index: false }));
+app.get("/", (_req, res) => {
+  res.sendFile(path.join(PUBLIC_DIR, "index.html"));
+});
+app.get("/api/health", (_req, res) => {
+  res.json({ ok: true, service: "video-916-pro", ffmpeg: true });
+});
+
 // បង្កើត folder សម្រាប់ទុកឯកសារបណ្តោះអាសន្ន
 const TMP_DIR = path.resolve("./tmp_dub");
 if (!fs.existsSync(TMP_DIR)) fs.mkdirSync(TMP_DIR, { recursive: true });
